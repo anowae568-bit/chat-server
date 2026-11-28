@@ -11,7 +11,7 @@ import jwt from 'jsonwebtoken';
 import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import { Server } from 'socket.io';
-
+import otpRouter from './otp.js';
 // =============================================================================
 // 1. CONFIGURATION & ENVIRONMENT
 // =============================================================================
@@ -496,12 +496,12 @@ const httpServer = http.createServer(app);
 
 // Essential behind Render's reverse proxy so express-rate-limit uses real client IP
 app.set('trust proxy', 1);
-
 app.use(helmet());
 app.use(cors({ origin: corsOriginCheck, credentials: false }));
 app.use(express.json({ limit: '1mb' }));
+app.use('/auth', otpRouter);
 
-const apiLimiter = rateLimit({
+  const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 200,
   standardHeaders: true,
