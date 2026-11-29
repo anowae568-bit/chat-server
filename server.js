@@ -12,6 +12,7 @@ import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import { Server } from 'socket.io';
 import otpRouter from './otp.js';
+import { joinByGroupId } from './joinpublic.js';
 // =============================================================================
 // 1. CONFIGURATION & ENVIRONMENT
 // =============================================================================
