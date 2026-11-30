@@ -501,7 +501,7 @@ app.use(helmet());
 app.use(cors({ origin: corsOriginCheck, credentials: false }));
 app.use(express.json({ limit: '1mb' }));
 app.use('/auth', otpRouter);
-
+app.post('/groups/join/:code', requireAuth, (req, res, next) => joinByGroupId(req, res, next, () => io));
   const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 200,
