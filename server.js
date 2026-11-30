@@ -13,7 +13,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import { Server } from 'socket.io';
 import otpRouter from './otp.js';
 import { joinByGroupId } from './joinpublic.js';
-import { livekitToken } from './livekit.js';
+import { AccessToken } from 'livekit-server-sdk';
 // =============================================================================
 // 1. CONFIGURATION & ENVIRONMENT
 // =============================================================================
@@ -532,6 +532,22 @@ const registerLimiter = rateLimit({
 
 app.use(apiLimiter);
 app.get('/livekit/token', requireAuth, livekitToken);
+async function livekitToken(req, res) {
+  const { LIVEKIT_API_KEY, LIVEKIT_API_SECRET } = process.env;
+  if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+    return res.status(500).json({ error: 'LiveKit not configured' });
+  }
+  const room = String(req.query.room || '').trim();
+  if (!room) return res.status(400).json({ error: 'room required' });
+
+  const identity = String(req.user?._id || req.user?.id);
+  const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
+    identity,
+    name: req.user?.name || req.user?.username || identity,
+  });
+  at.addGrant({ roomJoin: true, room });
+  res.json({ token: await at.toJwt(), url: process.env.LIVEKIT_URL });
+}
 // JWT Authentication Middleware
 async function requireAuth(req, res, next) {
   try {
