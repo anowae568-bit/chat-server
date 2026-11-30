@@ -13,6 +13,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import { Server } from 'socket.io';
 import otpRouter from './otp.js';
 import { joinByGroupId } from './joinpublic.js';
+import { livekitToken } from './livekit.js';
 // =============================================================================
 // 1. CONFIGURATION & ENVIRONMENT
 // =============================================================================
@@ -530,7 +531,7 @@ const registerLimiter = rateLimit({
 });
 
 app.use(apiLimiter);
-
+app.get('/livekit/token', requireAuth, livekitToken);
 // JWT Authentication Middleware
 async function requireAuth(req, res, next) {
   try {
