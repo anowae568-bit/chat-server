@@ -9,11 +9,12 @@ import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
-import { v2 as cloudinary } from 'cloudinary';
+import { createClient } from '@supabase/supabase-js';
 import { Server } from 'socket.io';
-import otpRouter from './otp.js';
+import otpRouter, { normalizeEmail, verifyEmailToken } from './otp.js';
 import { joinByGroupId } from './joinpublic.js';
 import { AccessToken } from 'livekit-server-sdk';
+
 // =============================================================================
 // 1. CONFIGURATION & ENVIRONMENT
 // =============================================================================
@@ -35,22 +36,29 @@ const JWT_SECRET =
         return crypto.randomBytes(32).toString('hex');
       })();
 
-const CLOUDINARY_CLOUD_NAME = process.env.CLOUDINARY_CLOUD_NAME?.trim() || '';
-const CLOUDINARY_API_KEY = process.env.CLOUDINARY_API_KEY?.trim() || '';
-const CLOUDINARY_API_SECRET = process.env.CLOUDINARY_API_SECRET?.trim() || '';
+// Supabase Storage (private bucket, files are served through signed URLs)
+const SUPABASE_URL = process.env.SUPABASE_URL?.trim() || '';
+const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY?.trim() || '';
+const SUPABASE_BUCKET = process.env.SUPABASE_BUCKET?.trim() || '';
 
-if (CLOUDINARY_CLOUD_NAME && CLOUDINARY_API_KEY && CLOUDINARY_API_SECRET) {
-  cloudinary.config({
-    cloud_name: CLOUDINARY_CLOUD_NAME,
-    api_key: CLOUDINARY_API_KEY,
-    api_secret: CLOUDINARY_API_SECRET,
-    secure: true,
-  });
+const supabase =
+  SUPABASE_URL && SUPABASE_SERVICE_KEY
+    ? createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      })
+    : null;
+
+function isStorageConfigured() {
+  return Boolean(supabase && SUPABASE_BUCKET);
 }
 
-function isCloudinaryConfigured() {
-  return Boolean(CLOUDINARY_CLOUD_NAME && CLOUDINARY_API_KEY && CLOUDINARY_API_SECRET);
-}
+// 0 = never delete old chat media. Set e.g. 30 on Render to delete chat files after 30 days.
+const MEDIA_RETENTION_DAYS = Number(process.env.MEDIA_RETENTION_DAYS) || 0;
+// Set REQUIRE_EMAIL_VERIFY=false only temporarily while the app is being updated.
+const REQUIRE_EMAIL_VERIFY = process.env.REQUIRE_EMAIL_VERIFY !== 'false';
+
+const SIGNED_URL_TTL_SEC = 6 * 60 * 60; // chat media links last 6 hours
+const PUBLIC_URL_TTL_SEC = 365 * 24 * 60 * 60; // avatars, group photos, post images
 
 const allowedOrigins = new Set(
   [
@@ -76,7 +84,7 @@ function corsOriginCheck(origin, callback) {
 }
 
 // =============================================================================
-// 2. MONGOOSE SCHEMAS & MODELS (MongoDB Atlas — Zero Local Disk Storage)
+// 2. MONGOOSE SCHEMAS & MODELS
 // =============================================================================
 
 const { Schema, Types } = mongoose;
@@ -93,6 +101,24 @@ const UserSchema = new Schema(
       index: true,
     },
     displayName: { type: String, required: true, trim: true, maxlength: 60 },
+    // Unique (case-insensitive) so nobody can copy another person's display name.
+    // Sparse because accounts created before this rule do not have the field yet.
+    displayNameLower: {
+      type: String,
+      unique: true,
+      sparse: true,
+      lowercase: true,
+      trim: true,
+    },
+    // One account per email. Gmail dots and +tags are removed in emailNormalized.
+    email: { type: String, default: '', trim: true, lowercase: true },
+    emailNormalized: {
+      type: String,
+      unique: true,
+      sparse: true,
+      lowercase: true,
+      trim: true,
+    },
     passwordHash: { type: String, required: true, select: false },
     avatarUrl: { type: String, default: '', trim: true },
     bio: { type: String, default: '', trim: true, maxlength: 240 },
@@ -145,6 +171,33 @@ const ReadReceiptSchema = new Schema(
   { _id: false }
 );
 
+const MediaSchema = new Schema(
+  {
+    path: { type: String, required: true },
+    name: { type: String, default: '' },
+    size: { type: Number, default: 0 },
+    mime: { type: String, default: '' },
+    kind: { type: String, enum: ['image', 'audio', 'video', 'file'], required: true },
+    durationSec: { type: Number, default: 0 },
+    expired: { type: Boolean, default: false },
+  },
+  { _id: false }
+);
+
+const CallInfoSchema = new Schema(
+  {
+    callId: { type: String, required: true },
+    kind: { type: String, enum: ['audio', 'video'], default: 'audio' },
+    status: {
+      type: String,
+      enum: ['missed', 'declined', 'cancelled', 'ended'],
+      default: 'missed',
+    },
+    durationSec: { type: Number, default: 0 },
+  },
+  { _id: false }
+);
+
 const MessageSchema = new Schema(
   {
     chatType: { type: String, enum: ['dm', 'group'], required: true },
@@ -152,8 +205,15 @@ const MessageSchema = new Schema(
     sender: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     recipient: { type: Schema.Types.ObjectId, ref: 'User', default: null },
     group: { type: Schema.Types.ObjectId, ref: 'Group', default: null },
+    kind: {
+      type: String,
+      enum: ['text', 'image', 'audio', 'video', 'file', 'call'],
+      default: 'text',
+    },
     text: { type: String, default: '', trim: true, maxlength: 4000 },
     imageUrl: { type: String, default: '', trim: true },
+    media: { type: MediaSchema, default: null },
+    call: { type: CallInfoSchema, default: null },
     readBy: { type: [ReadReceiptSchema], default: [] },
     deliveredTo: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   },
@@ -162,6 +222,23 @@ const MessageSchema = new Schema(
 MessageSchema.index({ conversationKey: 1, createdAt: -1 });
 MessageSchema.index({ recipient: 1, chatType: 1, deliveredTo: 1 });
 MessageSchema.index({ group: 1, chatType: 1, deliveredTo: 1 });
+MessageSchema.index({ 'media.path': 1 }, { sparse: true });
+
+// Every file uploaded to Supabase has a record here (owner, type, size).
+const UploadSchema = new Schema(
+  {
+    owner: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    path: { type: String, required: true, unique: true },
+    purpose: { type: String, default: 'chat' },
+    kind: { type: String, enum: ['image', 'audio', 'video', 'file'], required: true },
+    mime: { type: String, default: '' },
+    size: { type: Number, default: 0 },
+    name: { type: String, default: '' },
+    durationSec: { type: Number, default: 0 },
+  },
+  { timestamps: true }
+);
+UploadSchema.index({ createdAt: 1 });
 
 const PostSchema = new Schema(
   {
@@ -196,6 +273,7 @@ FollowSchema.index(
 const User = mongoose.models.User || mongoose.model('User', UserSchema);
 const Group = mongoose.models.Group || mongoose.model('Group', GroupSchema);
 const Message = mongoose.models.Message || mongoose.model('Message', MessageSchema);
+const Upload = mongoose.models.Upload || mongoose.model('Upload', UploadSchema);
 const Post = mongoose.models.Post || mongoose.model('Post', PostSchema);
 const Follow = mongoose.models.Follow || mongoose.model('Follow', FollowSchema);
 
@@ -205,6 +283,20 @@ const Follow = mongoose.models.Follow || mongoose.model('Follow', FollowSchema);
 
 const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,30}$/;
+const RESERVED_NAMES = new Set([
+  'admin',
+  'administrator',
+  'root',
+  'support',
+  'system',
+  'moderator',
+  'mod',
+  'staff',
+  'official',
+  'help',
+  'security',
+  'gamingwhitechat',
+]);
 
 function isNonEmptyString(val) {
   return typeof val === 'string' && val.trim().length > 0;
@@ -213,6 +305,13 @@ function isNonEmptyString(val) {
 function normalizeUsername(raw) {
   if (typeof raw !== 'string') return '';
   return raw.trim().replace(/^@+/, '');
+}
+
+function cleanDisplayName(raw) {
+  if (typeof raw !== 'string') return '';
+  const v = raw.trim().replace(/\s+/g, ' ');
+  if (/[\u0000-\u001f\u007f]/.test(v)) return '';
+  return v;
 }
 
 function isValidObjectId(id) {
@@ -257,6 +356,11 @@ function toPublicUser(user) {
   };
 }
 
+// Same as toPublicUser, plus the email. Only used for the logged-in user's own account.
+function toSelfUser(user) {
+  return { ...toPublicUser(user), email: user.email || '' };
+}
+
 function formatGroup(group, currentUserId) {
   const uid = currentUserId ? String(currentUserId) : '';
   const members = (group.members || []).map((m) => {
@@ -286,6 +390,8 @@ function formatGroup(group, currentUserId) {
 }
 
 function formatMessage(msg) {
+  const hasMedia = msg.media && msg.media.path;
+  const hasCall = msg.call && msg.call.callId;
   return {
     id: String(msg._id),
     _id: String(msg._id),
@@ -294,8 +400,29 @@ function formatMessage(msg) {
     sender: msg.sender && msg.sender._id ? toPublicUser(msg.sender) : { id: String(msg.sender) },
     recipientId: msg.recipient ? String(msg.recipient._id || msg.recipient) : null,
     groupId: msg.group ? String(msg.group._id || msg.group) : null,
+    kind: msg.kind || (msg.imageUrl ? 'image' : 'text'),
     text: msg.text || '',
     imageUrl: msg.imageUrl || '',
+    media: hasMedia
+      ? {
+          path: msg.media.path,
+          name: msg.media.name || '',
+          size: msg.media.size || 0,
+          mime: msg.media.mime || '',
+          kind: msg.media.kind,
+          durationSec: msg.media.durationSec || 0,
+          expired: Boolean(msg.media.expired),
+          url: '', // filled by attachMediaUrls()
+        }
+      : null,
+    call: hasCall
+      ? {
+          callId: msg.call.callId,
+          kind: msg.call.kind,
+          status: msg.call.status,
+          durationSec: msg.call.durationSec || 0,
+        }
+      : null,
     readBy: (msg.readBy || []).map((r) => ({
       userId: String(r.user?._id || r.user),
       readAt: r.readAt,
@@ -316,36 +443,236 @@ function signToken(user) {
   );
 }
 
-function verifyImageMagicBytes(buffer) {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 12) return false;
-  // JPEG: FF D8 FF
-  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return true;
-  // PNG: 89 50 4E 47 0D 0A 1A 0A
-  if (
-    buffer[0] === 0x89 &&
-    buffer[1] === 0x50 &&
-    buffer[2] === 0x4e &&
-    buffer[3] === 0x47
-  ) {
-    return true;
+// Returns an error text if the names are not allowed, otherwise ''.
+async function findNameConflict({ username, displayName, excludeId }) {
+  const ex = excludeId ? { _id: { $ne: excludeId } } : {};
+  if (username) {
+    const ul = username.toLowerCase();
+    if (RESERVED_NAMES.has(ul)) return 'This username is reserved.';
+    if (await User.exists({ ...ex, usernameLower: ul })) return 'Username is already taken.';
   }
-  // GIF: GIF87a or GIF89a
-  if (
-    buffer[0] === 0x47 &&
-    buffer[1] === 0x49 &&
-    buffer[2] === 0x46 &&
-    buffer[3] === 0x38
-  ) {
-    return true;
+  if (displayName) {
+    const dl = displayName.toLowerCase();
+    if (RESERVED_NAMES.has(dl)) return 'This display name is reserved.';
+    const taken = await User.exists({
+      ...ex,
+      $or: [
+        { displayNameLower: dl },
+        { usernameLower: dl },
+        { displayName: new RegExp(`^${escapeRegex(displayName)}$`, 'i') },
+      ],
+    });
+    if (taken) return 'Display name is already taken.';
   }
-  // WebP: RIFF....WEBP
-  if (
-    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return true;
+  return '';
+}
+
+// Sets displayNameLower for accounts created before the unique-name rule.
+async function backfillDisplayNames() {
+  const seen = new Set(
+    (await User.find({ displayNameLower: { $exists: true, $ne: null } })
+      .select('displayNameLower')
+      .lean()).map((u) => u.displayNameLower)
+  );
+  const missing = await User.find({
+    $or: [{ displayNameLower: { $exists: false } }, { displayNameLower: null }],
+  })
+    .select('displayName')
+    .lean();
+  let done = 0;
+  for (const u of missing) {
+    const dl = String(u.displayName || '').trim().toLowerCase();
+    if (!dl || seen.has(dl)) continue; // duplicates stay as they are
+    seen.add(dl);
+    await User.updateOne({ _id: u._id }, { $set: { displayNameLower: dl } });
+    done += 1;
   }
-  return false;
+  if (done) console.log(`[DB] Backfilled displayNameLower for ${done} users`);
+}
+
+// ---------- File type detection (never trust the client's MIME type) ----------
+
+const MB = 1024 * 1024;
+const KIND_LIMITS = { image: 10 * MB, audio: 15 * MB, video: 40 * MB, file: 20 * MB };
+const MAX_UPLOAD_BYTES = 40 * MB;
+
+const OOXML_TYPES = {
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+const LEGACY_OFFICE_TYPES = {
+  doc: 'application/msword',
+  xls: 'application/vnd.ms-excel',
+  ppt: 'application/vnd.ms-powerpoint',
+};
+
+function detectFile(buf, clientMime, originalName) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
+  const mime = String(clientMime || '').toLowerCase();
+  const ext = (String(originalName || '').split('.').pop() || '').toLowerCase();
+  const ascii = (a, b) => buf.toString('latin1', a, b);
+
+  // Images
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { kind: 'image', ext: 'jpg', contentType: 'image/jpeg' };
+  }
+  if (buf[0] === 0x89 && ascii(1, 4) === 'PNG') {
+    return { kind: 'image', ext: 'png', contentType: 'image/png' };
+  }
+  if (ascii(0, 4) === 'GIF8') {
+    return { kind: 'image', ext: 'gif', contentType: 'image/gif' };
+  }
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') {
+    return { kind: 'image', ext: 'webp', contentType: 'image/webp' };
+  }
+
+  // Audio
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WAVE') {
+    return { kind: 'audio', ext: 'wav', contentType: 'audio/wav' };
+  }
+  if (ascii(0, 4) === 'OggS') {
+    return { kind: 'audio', ext: 'ogg', contentType: 'audio/ogg' };
+  }
+  if (ascii(0, 5) === '#!AMR') {
+    return { kind: 'audio', ext: 'amr', contentType: 'audio/amr' };
+  }
+  if (buf[0] === 0xff && (buf[1] & 0xf6) === 0xf0) {
+    return { kind: 'audio', ext: 'aac', contentType: 'audio/aac' };
+  }
+  if (
+    ascii(0, 3) === 'ID3' ||
+    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 && (buf[1] & 0x06) !== 0)
+  ) {
+    return { kind: 'audio', ext: 'mp3', contentType: 'audio/mpeg' };
+  }
+
+  // MP4 family (audio m4a / video mp4, mov, 3gp)
+  if (buf.length >= 12 && ascii(4, 8) === 'ftyp') {
+    const brand = ascii(8, 12);
+    const wantsAudio = mime.startsWith('audio/');
+    if (brand === 'M4A ' || brand === 'M4B ') {
+      return { kind: 'audio', ext: 'm4a', contentType: 'audio/mp4' };
+    }
+    if (brand.startsWith('3g')) {
+      return wantsAudio
+        ? { kind: 'audio', ext: '3gp', contentType: 'audio/3gpp' }
+        : { kind: 'video', ext: '3gp', contentType: 'video/3gpp' };
+    }
+    if (brand === 'qt  ') {
+      return { kind: 'video', ext: 'mov', contentType: 'video/quicktime' };
+    }
+    return wantsAudio
+      ? { kind: 'audio', ext: 'm4a', contentType: 'audio/mp4' }
+      : { kind: 'video', ext: 'mp4', contentType: 'video/mp4' };
+  }
+
+  // WebM / Matroska (audio or video, decided by what the app says it recorded)
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return mime.startsWith('audio/')
+      ? { kind: 'audio', ext: 'webm', contentType: 'audio/webm' }
+      : { kind: 'video', ext: 'webm', contentType: 'video/webm' };
+  }
+
+  // Documents
+  if (ascii(0, 4) === '%PDF') {
+    return { kind: 'file', ext: 'pdf', contentType: 'application/pdf' };
+  }
+  if (buf[0] === 0x50 && buf[1] === 0x4b && buf
+      return { kind: 'file', ext, contentType: OOXML_TYPES[ext] };
+  }
+  if (
+    buf[0] === 0xd0 &&
+    buf[1] === 0xcf &&
+    buf[2] === 0x11 &&
+    buf[3] === 0xe0 &&
+    LEGACY_OFFICE_TYPES[ext]
+  ) {
+    return { kind: 'file', ext, contentType: LEGACY_OFFICE_TYPES[ext] };
+  }
+  if ((ext === 'txt' || ext === 'csv') && (mime === 'text/plain' || mime === 'text/csv')) {
+    const head = buf.subarray(0, Math.min(buf.length, 4096));
+    if (!head.includes(0)) {
+      return {
+        kind: 'file',
+        ext,
+        contentType: ext === 'csv' ? 'text/csv' : 'text/plain',
+      };
+    }
+  }
+  return null;
+}
+
+function cleanFileName(name) {
+  return (
+    String(name || 'file')
+      .replace(/[\\/\u0000-\u001f]/g, '_')
+      .trim()
+      .slice(0, 120) || 'file'
+  );
+}
+
+// Adds a short-lived signed download link (media.url) to every message that has a file.
+async function attachMediaUrls(list) {
+  if (!isStorageConfigured() || !Array.isArray(list)) return list;
+  const items = list.filter((m) => m && m.media && m.media.path && !m.media.expired);
+  const paths = [...new Set(items.map((m) => m.media.path))];
+  if (!paths.length) return list;
+
+  const urlMap = new Map();
+  for (let i = 0; i < paths.length; i += 100) {
+    const chunk = paths.slice(i, i + 100);
+    const { data, error } = await supabase.storage
+      .from(SUPABASE_BUCKET)
+      .createSignedUrls(chunk, SIGNED_URL_TTL_SEC);
+    if (error) {
+      console.error('[storage] createSignedUrls', error.message);
+      continue;
+    }
+    for (const row of data || []) {
+      if (row && row.path && row.signedUrl && !row.error) urlMap.set(row.path, row.signedUrl);
+    }
+  }
+  for (const m of items) m.media.url = urlMap.get(m.media.path) || '';
+  return list;
+}
+
+async function canAccessMediaPath(user, path) {
+  if (typeof path !== 'string' || !/^[A-Za-z0-9/_.-]{1,200}$/.test(path) || path.includes('..')) {
+    return false;
+  }
+  if (path.startsWith('public/')) return true;
+  const m = path.match(/^chat\/([a-f0-9]{24})\//);
+  if (!m) return false;
+  const uid = String(user._id);
+  if (m[1] === uid) return true;
+  const msg = await Message.findOne({ 'media.path': path })
+    .select('chatType sender recipient group')
+    .lean();
+  if (!msg) return false;
+  if (msg.chatType === 'dm') {
+    return [String(msg.sender), String(msg.recipient)].includes(uid);
+  }
+  return Boolean(await Group.exists({ _id: msg.group, 'members.user': user._id }));
+}
+
+// Deletes old chat files so the free 1 GB storage does not fill up.
+async function cleanupOldMedia() {
+  if (!MEDIA_RETENTION_DAYS || !isStorageConfigured()) return;
+  const cutoff = new Date(Date.now() - MEDIA_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  const old = await Upload.find({ createdAt: { $lt: cutoff }, path: { $regex: '^chat/' } })
+    .limit(200)
+    .lean();
+  if (!old.length) return;
+  const paths = old.map((o) => o.path);
+  const { error } = await supabase.storage.from(SUPABASE_BUCKET).remove(paths);
+  if (error) {
+    console.error('[cleanup] remove failed', error.message);
+    return;
+  }
+  await Message.updateMany({ 'media.path': { $in: paths } }, { $set: { 'media.expired': true } });
+  await Upload.deleteMany({ path: { $in: paths } });
+  console.log(`[cleanup] removed ${paths.length} old files`);
 }
 
 // Track active Socket.IO connections per userId in memory
@@ -477,6 +804,13 @@ async function buildUserBootstrap(userId) {
     })
   );
 
+  // lastMessage is the same object as the last item of recentMessages,
+  // so one pass over recentMessages fills the signed links everywhere.
+  await attachMediaUrls([
+    ...dms.flatMap((d) => d.recentMessages),
+    ...groupSummaries.flatMap((g) => g.recentMessages),
+  ]);
+
   const totalUnread =
     dms.reduce((sum, d) => sum + d.unreadCount, 0) +
     groupSummaries.reduce((sum, g) => sum + g.unreadCount, 0);
@@ -501,9 +835,8 @@ app.set('trust proxy', 1);
 app.use(helmet());
 app.use(cors({ origin: corsOriginCheck, credentials: false }));
 app.use(express.json({ limit: '1mb' }));
-app.use('/auth', otpRouter);
-app.post('/groups/join/:code', requireAuth, (req, res, next) => joinByGroupId(req, res, next, () => io));
-  const apiLimiter = rateLimit({
+
+const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 200,
   standardHeaders: true,
@@ -530,24 +863,25 @@ const registerLimiter = rateLimit({
   message: { error: 'Too many registration attempts. Please try again later.' },
 });
 
-app.use(apiLimiter);
-app.get('/livekit/token', requireAuth, livekitToken);
-async function livekitToken(req, res) {
-  const { LIVEKIT_API_KEY, LIVEKIT_API_SECRET } = process.env;
-  if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
-    return res.status(500).json({ error: 'LiveKit not configured' });
-  }
-  const room = String(req.query.room || '').trim();
-  if (!room) return res.status(400).json({ error: 'room required' });
+const uploadLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many uploads, please slow down.' },
+});
 
-  const identity = String(req.user?._id || req.user?.id);
-  const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
-    identity,
-    name: req.user?.name || req.user?.username || identity,
-  });
-  at.addGrant({ roomJoin: true, room });
-  res.json({ token: await at.toJwt(), url: process.env.LIVEKIT_URL });
-}
+app.use(apiLimiter);
+
+// OTP routes (/auth/send-otp, /auth/verify-otp). They have their own stricter limits.
+app.use('/auth', otpRouter);
+
+// Join a group by its id. If it is not a group id, joinByGroupId calls next()
+// and the invite-code route further below handles it.
+app.post('/groups/join/:code', requireAuth, (req, res, next) =>
+  joinByGroupId(req, res, next, () => io)
+);
+
 // JWT Authentication Middleware
 async function requireAuth(req, res, next) {
   try {
@@ -588,7 +922,7 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     dbConnected: mongoose.connection.readyState === 1,
-    cloudinaryConfigured: isCloudinaryConfigured(),
+    storageConfigured: isStorageConfigured(),
     uptimeSeconds: Math.round(process.uptime()),
   });
 });
@@ -597,11 +931,14 @@ app.get('/health', (_req, res) => {
 // 6. AUTH ROUTES (/auth/register, /auth/login, /auth/me)
 // =============================================================================
 
+// Used to keep login timing the same whether or not the user exists
+const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 12);
+
 app.post('/auth/register', registerLimiter, async (req, res) => {
   try {
     const rawUsername = req.body?.username ?? req.body?.handle;
     const rawPassword = req.body?.password;
-    const rawDisplayName = req.body?.displayName;
+    const rawEmail = req.body?.email;
 
     const username = normalizeUsername(rawUsername);
     if (!USERNAME_REGEX.test(username)) {
@@ -617,33 +954,61 @@ app.post('/auth/register', registerLimiter, async (req, res) => {
       });
     }
 
-    if (!isNonEmptyString(rawDisplayName) || rawDisplayName.trim().length > 60) {
+    const displayName = cleanDisplayName(req.body?.displayName);
+    if (!displayName || displayName.length > 60) {
       return res.status(400).json({
         error: 'Display name is required and must be 60 characters or fewer.',
       });
     }
 
-    const usernameLower = username.toLowerCase();
-    const existing = await User.findOne({ usernameLower }).lean();
-    if (existing) {
-      return res.status(409).json({ error: 'Username is already taken.' });
+    // Email: must be verified with an OTP, and one email can only have one account
+    let email = '';
+    let emailNormalized;
+    const verifiedEmail = verifyEmailToken(req.body?.emailToken);
+    if (verifiedEmail) {
+      if (normalizeEmail(rawEmail) !== verifiedEmail) {
+        return res.status(400).json({ error: 'Email does not match the verified email.' });
+      }
+      email = String(rawEmail).trim().toLowerCase();
+      emailNormalized = verifiedEmail;
+    } else if (REQUIRE_EMAIL_VERIFY) {
+      return res.status(400).json({ error: 'Please verify your email with the OTP first.' });
+    }
+
+    if (emailNormalized && (await User.exists({ emailNormalized }))) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+
+    const conflict = await findNameConflict({ username, displayName });
+    if (conflict) {
+      return res.status(409).json({ error: conflict });
     }
 
     const passwordHash = await bcrypt.hash(rawPassword, 12);
     const user = await User.create({
       username,
-      usernameLower,
-      displayName: rawDisplayName.trim(),
+      usernameLower: username.toLowerCase(),
+      displayName,
+      displayNameLower: displayName.toLowerCase(),
+      email,
+      ...(emailNormalized ? { emailNormalized } : {}),
       passwordHash,
     });
 
     const token = signToken(user);
     return res.status(201).json({
       token,
-      user: toPublicUser(user),
-    });
+      user: toSelfUser(user),
+      });
   } catch (err) {
     if (err?.code === 11000) {
+      const key = Object.keys(err.keyPattern || {})[0] || '';
+      if (key === 'emailNormalized') {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+      if (key === 'displayNameLower') {
+        return res.status(409).json({ error: 'Display name is already taken.' });
+      }
       return res.status(409).json({ error: 'Username is already taken.' });
     }
     console.error('[POST /auth/register]', err);
@@ -653,28 +1018,33 @@ app.post('/auth/register', registerLimiter, async (req, res) => {
 
 app.post('/auth/login', loginLimiter, async (req, res) => {
   try {
-    const rawUsername = req.body?.username ?? req.body?.handle;
+    const identifier = String(req.body?.username ?? req.body?.handle ?? req.body?.email ?? '').trim();
     const rawPassword = req.body?.password;
 
-    const username = normalizeUsername(rawUsername);
-    if (!username) {
-      return res.status(400).json({ error: 'Username is required.' });
+    if (!identifier) {
+      return res.status(400).json({ error: 'Username or email is required.' });
     }
     if (typeof rawPassword !== 'string' || rawPassword.length === 0) {
       return res.status(400).json({ error: 'Password is required.' });
     }
 
-    const user = await User.findOne({ usernameLower: username.toLowerCase() }).select(
-      '+passwordHash'
-    );
-
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
+    // Login works with @username or with the registered email
+    let query;
+    if (identifier.includes('@') && !identifier.startsWith('@')) {
+      const emailNormalized = normalizeEmail(identifier);
+      query = emailNormalized ? { emailNormalized } : null;
+    } else {
+      const username = normalizeUsername(identifier);
+      query = username ? { usernameLower: username.toLowerCase() } : null;
     }
 
-    const passwordMatches = await bcrypt.compare(rawPassword, user.passwordHash);
-    if (!passwordMatches) {
-      return res.status(401).json({ error: 'Wrong password' });
+    const user = query ? await User.findOne(query).select('+passwordHash') : null;
+    const passwordMatches = await bcrypt.compare(
+      rawPassword,
+      user ? user.passwordHash : DUMMY_HASH
+    );
+    if (!user || !passwordMatches) {
+      return res.status(401).json({ error: 'Invalid username or password.' });
     }
 
     const token = signToken(user);
@@ -682,7 +1052,7 @@ app.post('/auth/login', loginLimiter, async (req, res) => {
 
     return res.json({
       token,
-      user: toPublicUser(user),
+      user: toSelfUser(user),
       dms: bootstrap.dms,
       groups: bootstrap.groups,
       totalUnread: bootstrap.totalUnread,
@@ -697,7 +1067,7 @@ app.get('/auth/me', requireAuth, async (req, res) => {
   try {
     const bootstrap = await buildUserBootstrap(req.user._id);
     return res.json({
-      user: toPublicUser(req.user),
+      user: toSelfUser(req.user),
       dms: bootstrap.dms,
       groups: bootstrap.groups,
       totalUnread: bootstrap.totalUnread,
@@ -717,10 +1087,16 @@ app.patch('/users/me', requireAuth, async (req, res) => {
     const updates = {};
 
     if (req.body?.displayName !== undefined) {
-      if (!isNonEmptyString(req.body.displayName) || req.body.displayName.trim().length > 60) {
+      const displayName = cleanDisplayName(req.body.displayName);
+      if (!displayName || displayName.length > 60) {
         return res.status(400).json({ error: 'Display name must be 1-60 characters.' });
       }
-      updates.displayName = req.body.displayName.trim();
+      const conflict = await findNameConflict({ displayName, excludeId: req.user._id });
+      if (conflict) {
+        return res.status(409).json({ error: conflict });
+      }
+      updates.displayName = displayName;
+      updates.displayNameLower = displayName.toLowerCase();
     }
 
     if (req.body?.bio !== undefined) {
@@ -742,8 +1118,11 @@ app.patch('/users/me', requireAuth, async (req, res) => {
       { $set: updates },
       { new: true }
     );
-    return res.json({ user: toPublicUser(updated) });
+    return res.json({ user: toSelfUser(updated) });
   } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'Display name is already taken.' });
+    }
     console.error('[PATCH /users/me]', err);
     return res.status(500).json({ error: 'Failed to update profile' });
   }
@@ -801,89 +1180,154 @@ app.get('/users/:userId', requireAuth, async (req, res) => {
 });
 
 // =============================================================================
-// 8. PHOTO UPLOAD (POST /upload — Multer Memory + Cloudinary, Max 5 MB, Images Only)
+// 8. FILE UPLOAD (POST /upload — photos, voice, video, documents → Supabase)
 // =============================================================================
+//
+// purpose = "chat"    -> private file, returns { path, url (6h) }. Send `mediaPath` in the message.
+// purpose = "profile" | "group" | "post" -> images only, returns a long-lived `url`.
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const UPLOAD_PURPOSES = new Set(['chat', 'profile', 'group', 'post']);
 
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 5 * 1024 * 1024, // 5 MB
+    fileSize: MAX_UPLOAD_BYTES,
     files: 1,
-  },
-  fileFilter: (_req, file, cb) => {
-    if (!ALLOWED_IMAGE_MIMES.has(file.mimetype)) {
-      return cb(new Error('Only JPEG, PNG, WebP, and GIF images are allowed.'));
-    }
-    return cb(null, true);
+    fields: 10,
   },
 });
 
-function uploadToCloudinary(buffer, folder = 'chat_app') {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(
-      {
-        folder,
-        resource_type: 'image',
-        transformation: [{ quality: 'auto', fetch_format: 'auto' }],
-      },
-      (error, result) => {
-        if (error) return reject(error);
-        return resolve(result);
-      }
-    );
-    stream.end(buffer);
-  });
-}
-
-app.post('/upload', requireAuth, (req, res) => {
+app.post('/upload', uploadLimiter, requireAuth, (req, res) => {
   upload.single('file')(req, res, async (multerErr) => {
     try {
       if (multerErr) {
         if (multerErr.code === 'LIMIT_FILE_SIZE') {
-          return res.status(413).json({ error: 'Image exceeds maximum size of 5 MB.' });
+          return res.status(413).json({ error: 'File is too large.' });
         }
         return res.status(400).json({ error: multerErr.message || 'Invalid file upload.' });
       }
 
-      if (!req.file) {
-        return res
-          .status(400)
-          .json({ error: 'No image file provided. Send multipart/form-data field "file".' });
-      }
-
-      if (!verifyImageMagicBytes(req.file.buffer)) {
-        return res.status(400).json({ error: 'File contents are not a valid image.' });
-      }
-
-      if (!isCloudinaryConfigured()) {
+      if (!isStorageConfigured()) {
         return res.status(503).json({
           error:
-            'Cloudinary is not configured on the server. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET.',
+            'File storage is not configured on the server. Set SUPABASE_URL, SUPABASE_SERVICE_KEY and SUPABASE_BUCKET.',
         });
       }
 
-      const folderRaw = typeof req.body?.purpose === 'string' ? req.body.purpose : 'general';
-      const safeFolder = ['profile', 'group', 'post', 'chat'].includes(folderRaw)
-        ? `chat_app/${folderRaw}`
-        : 'chat_app/general';
+      const file = req.file;
+      if (!file) {
+        return res
+          .status(400)
+          .json({ error: 'No file provided. Send multipart/form-data field "file".' });
+      }
 
-      const result = await uploadToCloudinary(req.file.buffer, safeFolder);
+      const purposeRaw = typeof req.body?.purpose === 'string' ? req.body.purpose : 'chat';
+      const purpose = UPLOAD_PURPOSES.has(purposeRaw) ? purposeRaw : 'chat';
+
+      const detected = detectFile(file.buffer, file.mimetype, file.originalname);
+      if (!detected) {
+        return res.status(400).json({
+          error:
+            'Unsupported file. Allowed: images, voice/audio, video (mp4, mov, webm, 3gp), PDF, Word, Excel, PowerPoint, txt, csv.',
+        });
+      }
+      if (purpose !== 'chat' && detected.kind !== 'image') {
+        return res.status(400).json({ error: 'Only images are allowed here.' });
+      }
+      if (file.size > KIND_LIMITS[detected.kind]) {
+        return res.status(413).json({
+          error: `${detected.kind} files can be at most ${Math.round(KIND_LIMITS[detected.kind] / MB)} MB.`,
+        });
+      }
+
+      const uid = String(req.user._id);
+      const folder = purpose === 'chat' ? `chat/${uid}` : `public/${purpose}/${uid}`;
+      const path = `${folder}/${crypto.randomUUID()}.${detected.ext}`;
+
+      const { error: upErr } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .upload(path, file.buffer, {
+          contentType: detected.contentType,
+          upsert: false,
+          cacheControl: '3600',
+        });
+      if (upErr) {
+        console.error('[POST /upload] storage', upErr.message);
+        return res.status(502).json({ error: 'Storage upload failed' });
+      }
+
+      const rawDuration = Number(req.body?.durationSec);
+      const durationSec =
+        (detected.kind === 'audio' || detected.kind === 'video') && Number.isFinite(rawDuration)
+          ? Math.min(Math.max(Math.round(rawDuration), 0), 3600)
+          : 0;
+
+      const record = await Upload.create({
+        owner: req.user._id,
+        path,
+        purpose,
+        kind: detected.kind,
+        mime: detected.contentType,
+        size: file.size,
+        name: cleanFileName(file.originalname),
+        durationSec,
+      });
+
+      const { data: signed, error: signErr } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .createSignedUrl(path, purpose === 'chat' ? SIGNED_URL_TTL_SEC : PUBLIC_URL_TTL_SEC);
+      if (signErr) console.error('[POST /upload] sign', signErr.message);
 
       return res.status(201).json({
-        url: result.secure_url,
-        publicId: result.public_id,
-        width: result.width,
-        height: result.height,
-        bytes: result.bytes,
-        format: result.format,
+        uploadId: String(record._id),
+        path,
+        url: signed?.signedUrl || '',
+        kind: detected.kind,
+        mime: detected.contentType,
+        size: file.size,
+        name: record.name,
+        durationSec,
       });
     } catch (err) {
       console.error('[POST /upload]', err);
-      return res.status(500).json({ error: 'Image upload failed' });
+      return res.status(500).json({ error: 'Upload failed' });
     }
   });
+});
+
+// Fresh signed links for files (use when a link from the app has expired).
+app.post('/media/sign', requireAuth, async (req, res) => {
+  try {
+    if (!isStorageConfigured()) {
+      return res.status(503).json({ error: 'File storage is not configured' });
+    }
+    const paths = Array.isArray(req.body?.paths) ? req.body.paths.slice(0, 50) : [];
+    if (!paths.length) {
+      return res.status(400).json({ error: 'paths array is required' });
+    }
+
+    const allowed = [];
+    for (const p of paths) {
+      if (await canAccessMediaPath(req.user, p)) allowed.push(p);
+    }
+    const urls = {};
+    if (allowed.length) {
+      const { data, error } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .createSignedUrls(allowed, SIGNED_URL_TTL_SEC);
+      if (error) {
+        console.error('[POST /media/sign]', error.message);
+        return res.status(502).json({ error: 'Could not create links' });
+      }
+      for (const row of data || []) {
+        if (row && row.path && row.signedUrl && !row.error) urls[row.path] = row.signedUrl;
+      }
+    }
+    return res.json({ urls });
+  } catch (err) {
+    console.error('[POST /media/sign]', err);
+    return res.status(500).json({ error: 'Failed to sign links' });
+  }
 });
 
 // =============================================================================
@@ -926,9 +1370,12 @@ app.get('/messages/dm/:peerId', requireAuth, async (req, res) => {
       .populate('sender', 'username displayName avatarUrl isOnline lastSeenAt')
       .lean();
 
+    const formatted = messages.reverse().map(formatMessage);
+    await attachMediaUrls(formatted);
+
     return res.json({
       peer: toPublicUser(peer),
-      messages: messages.reverse().map(formatMessage),
+      messages: formatted,
     });
   } catch (err) {
     console.error('[GET /messages/dm/:peerId]', err);
@@ -962,9 +1409,12 @@ app.get('/messages/group/:groupId', requireAuth, async (req, res) => {
       .populate('sender', 'username displayName avatarUrl isOnline lastSeenAt')
       .lean();
 
+    const formatted = messages.reverse().map(formatMessage);
+    await attachMediaUrls(formatted);
+
     return res.json({
       groupId: req.params.groupId,
-      messages: messages.reverse().map(formatMessage),
+      messages: formatted,
     });
   } catch (err) {
     console.error('[GET /messages/group/:groupId]', err);
@@ -972,11 +1422,44 @@ app.get('/messages/group/:groupId', requireAuth, async (req, res) => {
   }
 });
 
-async function createAndDispatchDm({ senderUser, recipientId, text, imageUrl }) {
+// Checks that an uploaded file belongs to the sender, and returns its stored details.
+async function resolveMedia(senderId, mediaPath) {
+  if (!mediaPath) return { media: null };
+  if (typeof mediaPath !== 'string' || !mediaPath.startsWith(`chat/${senderId}/`)) {
+    return { error: 'Invalid mediaPath', status: 400 };
+  }
+  const up = await Upload.findOne({ path: mediaPath, owner: senderId }).lean();
+  if (!up) {
+    return { error: 'Uploaded file not found', status: 404 };
+  }
+  return {
+    media: {
+      path: up.path,
+      name: up.name,
+      size: up.size,
+      mime: up.mime,
+      kind: up.kind,
+      durationSec: up.durationSec || 0,
+      expired: false,
+    },
+  };
+}
+
+function pickMessageKind({ call, media, imageUrl }) {
+  if (call) return 'call';
+  if (media) return media.kind;
+  if (imageUrl) return 'image';
+  return 'text';
+}
+
+async function createAndDispatchDm({ senderUser, recipientId, text, imageUrl, mediaPath, call }) {
   const recipient = await User.findById(recipientId);
   if (!recipient) {
     return { error: 'Recipient not found', status: 404 };
   }
+
+  const resolved = await resolveMedia(String(senderUser._id), mediaPath);
+  if (resolved.error) return resolved;
 
   const deliveredTo = [senderUser._id];
   if (isUserOnline(recipient._id)) {
@@ -988,14 +1471,18 @@ async function createAndDispatchDm({ senderUser, recipientId, text, imageUrl }) 
     conversationKey: getDmKey(senderUser._id, recipient._id),
     sender: senderUser._id,
     recipient: recipient._id,
-    text,
-    imageUrl,
+    kind: pickMessageKind({ call, media: resolved.media, imageUrl }),
+    text: text || '',
+    imageUrl: imageUrl || '',
+    media: resolved.media,
+    call: call || null,
     readBy: [{ user: senderUser._id, readAt: new Date() }],
     deliveredTo,
   });
 
   await msg.populate('sender', 'username displayName avatarUrl isOnline lastSeenAt');
   const formatted = formatMessage(msg);
+  await attachMediaUrls([formatted]);
 
   io.to(`user:${String(recipient._id)}`).emit('new_dm', formatted);
   io.to(`user:${String(recipient._id)}`).emit('private_message', formatted);
@@ -1004,11 +1491,14 @@ async function createAndDispatchDm({ senderUser, recipientId, text, imageUrl }) 
   return { message: formatted };
 }
 
-async function createAndDispatchGroupMessage({ senderUser, groupId, text, imageUrl }) {
+async function createAndDispatchGroupMessage({ senderUser, groupId, text, imageUrl, mediaPath, call }) {
   const group = await Group.findOne({ _id: groupId, 'members.user': senderUser._id });
   if (!group) {
     return { error: 'Group not found or you are not a member.', status: 403 };
   }
+
+  const resolved = await resolveMedia(String(senderUser._id), mediaPath);
+  if (resolved.error) return resolved;
 
   const deliveredTo = [senderUser._id];
   for (const m of group.members) {
@@ -1023,14 +1513,18 @@ async function createAndDispatchGroupMessage({ senderUser, groupId, text, imageU
     conversationKey: `group:${String(group._id)}`,
     sender: senderUser._id,
     group: group._id,
-    text,
-    imageUrl,
+    kind: pickMessageKind({ call, media: resolved.media, imageUrl }),
+    text: text || '',
+    imageUrl: imageUrl || '',
+    media: resolved.media,
+    call: call || null,
     readBy: [{ user: senderUser._id, readAt: new Date() }],
     deliveredTo,
   });
 
   await msg.populate('sender', 'username displayName avatarUrl isOnline lastSeenAt');
   const formatted = formatMessage(msg);
+  await attachMediaUrls([formatted]);
 
   io.to(`group:${String(group._id)}`).emit('new_group_message', formatted);
   io.to(`group:${String(group._id)}`).emit('group_message', formatted);
@@ -1045,9 +1539,10 @@ app.post('/messages/dm/:peerId', requireAuth, async (req, res) => {
     }
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+    const mediaPath = typeof req.body?.mediaPath === 'string' ? req.body.mediaPath.trim() : '';
 
-    if (!text && !imageUrl) {
-      return res.status(400).json({ error: 'Message must include text or imageUrl.' });
+    if (!text && !imageUrl && !mediaPath) {
+      return res.status(400).json({ error: 'Message must include text, imageUrl or mediaPath.' });
     }
     if (!isValidHttpUrl(imageUrl)) {
       return res.status(400).json({ error: 'Invalid imageUrl' });
@@ -1058,6 +1553,7 @@ app.post('/messages/dm/:peerId', requireAuth, async (req, res) => {
       recipientId: req.params.peerId,
       text,
       imageUrl,
+      mediaPath,
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     return res.status(201).json({ message: result.message });
@@ -1074,19 +1570,21 @@ app.post('/messages/group/:groupId', requireAuth, async (req, res) => {
     }
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+    const mediaPath = typeof req.body?.mediaPath === 'string' ? req.body.mediaPath.trim() : '';
 
-    if (!text && !imageUrl) {
-      return res.status(400).json({ error: 'Message must include text or imageUrl.' });
+    if (!text && !imageUrl && !mediaPath) {
+      return res.status(400).json({ error: 'Message must include text, imageUrl or mediaPath.' });
     }
     if (!isValidHttpUrl(imageUrl)) {
       return res.status(400).json({ error: 'Invalid imageUrl' });
-    }
+      }
 
     const result = await createAndDispatchGroupMessage({
       senderUser: req.user,
       groupId: req.params.groupId,
       text,
       imageUrl,
+      mediaPath,
     });
     if (result.error) return res.status(result.status).json({ error: result.error });
     return res.status(201).json({ message: result.message });
@@ -1515,10 +2013,7 @@ app.delete('/groups/:groupId/leave', requireAuth, async (req, res) => {
       return res.json({ left: true, deletedEmptyGroup: true });
     }
 
-    if (
-      leavingMember.role === 'leader' &&
-      !remaining.some((m) => m.role === 'leader')
-    ) {
+    if (leavingMember.role === 'leader' && !remaining.some((m) => m.role === 'leader')) {
       remaining[0].role = 'leader';
       group.leader = remaining[0].user;
     }
@@ -1550,8 +2045,9 @@ app.post('/follows/users/:userId', requireAuth, async (req, res) => {
     }
     if (req.params.userId === String(req.user._id)) {
       return res.status(400).json({ error: 'You cannot follow yourself.' });
-    }
+        }
 
+  
     const target = await User.findById(req.params.userId);
     if (!target) {
       return res.status(404).json({ error: 'User not found' });
@@ -1864,7 +2360,143 @@ app.delete('/posts/:postId', requireAuth, async (req, res) => {
 });
 
 // =============================================================================
-// 13. SOCKET.IO SERVER WITH JWT AUTHENTICATION & OFFLINE DELIVERY
+// 13. VOICE / VIDEO CALLS (Socket.IO ringing + LiveKit media)
+// =============================================================================
+//
+// Flow:
+//   caller  -> socket "call_invite" { toUserId | groupId, kind: "audio" | "video" }
+//   callee  <- socket "incoming_call" { callId, room, kind, from, ... }
+//   callee  -> socket "call_accept" { callId }  (or "call_reject")
+//   both    -> GET /livekit/token?callId=<callId>, then connect to LiveKit
+//   either  -> socket "call_end" { callId }
+// Every finished call is saved in the chat as a message with kind = "call".
+
+const RING_MS = 45 * 1000;
+const calls = new Map(); // callId -> call
+const userCall = new Map(); // userId -> callId the user is currently in / being rung for
+
+function callParticipants(call) {
+  return new Set([call.callerId, ...call.invited, ...call.joined]);
+}
+
+function emitToCall(call, event, payload) {
+  for (const id of callParticipants(call)) {
+    io.to(`user:${id}`).emit(event, payload);
+  }
+}
+
+async function logCallMessage({ callerUser, chatType, peerId, groupId, kind, status, durationSec, callId }) {
+  const call = { callId, kind, status, durationSec };
+  if (chatType === 'dm') {
+    return createAndDispatchDm({ senderUser: callerUser, recipientId: peerId, text: '', call });
+  }
+  return createAndDispatchGroupMessage({ senderUser: callerUser, groupId, text: '', call });
+}
+
+function endCall(call, reason) {
+  if (!calls.has(call.id)) return;
+  calls.delete(call.id);
+  clearTimeout(call.timer);
+
+  const answered = Boolean(call.answeredAt);
+  const durationSec = answered
+    ? Math.max(0, Math.round((Date.now() - call.answeredAt) / 1000))
+    : 0;
+  const status = answered
+    ? 'ended'
+    : reason === 'declined'
+      ? 'declined'
+      : reason === 'cancelled'
+        ? 'cancelled'
+        : 'missed';
+
+  const everyone = callParticipants(call);
+  for (const id of everyone) {
+    if (userCall.get(id) === call.id) userCall.delete(id);
+  }
+  for (const id of everyone) {
+    io.to(`user:${id}`).emit('call_ended', { callId: call.id, reason, status, durationSec });
+  }
+
+  logCallMessage({
+    callerUser: call.callerUser,
+    chatType: call.chatType,
+    peerId: call.peerId,
+    groupId: call.groupId,
+    kind: call.kind,
+    status,
+    durationSec,
+    callId: call.id,
+  }).catch((err) => console.error('[call log]', err));
+}
+
+function leaveCall(call, uid) {
+  const ringing = call.state === 'ringing';
+  if (call.chatType === 'dm') {
+    if (uid === call.callerId) return endCall(call, ringing ? 'cancelled' : 'ended');
+    return endCall(call, ringing ? 'declined' : 'ended');
+  }
+  // Group call
+  if (ringing && uid === call.callerId) return endCall(call, 'cancelled');
+  call.joined.delete(uid);
+  if (userCall.get(uid) === call.id) userCall.delete(uid);
+  emitToCall(call, 'call_participant_left', { callId: call.id, userId: uid });
+  if (call.joined.size <= 1) endCall(call, 'ended');
+}
+
+function allowSocketEvent(socket, bucket, max, windowMs) {
+  const now = Date.now();
+  socket.data.rl = socket.data.rl || {};
+  const b = socket.data.rl[bucket] || { start: now, n: 0 };
+  if (now - b.start > windowMs) {
+    b.start = now;
+    b.n = 0;
+  }
+  b.n += 1;
+  socket.data.rl[bucket] = b;
+  return b.n <= max;
+}
+
+    let callId = String(req.query.callId || '').trim();
+    if (!callId) {
+      const room = String(req.query.room || '').trim();
+      if (room.startsWith('call:')) callId = room.slice(5);
+    }
+    if (!callId) return res.status(400).json({ error: 'callId required' });
+
+    const uid = String(req.user._id);
+    const call = calls.get(callId);
+    if (!call || !call.joined.has(uid)) {
+      return res.status(403).json({ error: 'You are not part of this call' });
+    }
+
+    const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
+      identity: uid,
+      name: req.user.displayName || req.user.username || uid,
+      ttl: '2h',
+    });
+    at.addGrant({
+      roomJoin: true,
+      room: call.room,
+      canPublish: true,
+      canSubscribe: true,
+      canPublishData: true,
+    });
+    return res.json({
+      token: await at.toJwt(),
+      url: process.env.LIVEKIT_URL,
+      room: call.room,
+      callId: call.id,
+      kind: call.kind,
+    });
+  } catch (err) {
+    console.error('[GET /livekit/token]', err);
+    return res.status(500).json({ error: 'Failed to create call token' });
+  }
+});
+
+// =============================================================================
+// 14. SOCKET.IO SERVER WITH JWT AUTHENTICATION & OFFLINE DELIVERY
 // =============================================================================
 
 const io = new Server(httpServer, {
@@ -1877,9 +2509,7 @@ const io = new Server(httpServer, {
 io.use(async (socket, next) => {
   try {
     const authToken =
-      typeof socket.handshake.auth?.token === 'string'
-        ? socket.handshake.auth.token
-        : '';
+      typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : '';
     const headerAuth =
       typeof socket.handshake.headers?.authorization === 'string'
         ? socket.handshake.headers.authorization
@@ -1933,7 +2563,7 @@ io.on('connection', async (socket) => {
     }
 
     socket.emit('bootstrap', {
-      user: toPublicUser(user),
+      user: toSelfUser(user),
       dms: bootstrap.dms,
       groups: bootstrap.groups,
       totalUnread: bootstrap.totalUnread,
@@ -1955,6 +2585,7 @@ io.on('connection', async (socket) => {
 
     if (offlineDocs.length > 0) {
       const formattedOffline = offlineDocs.map(formatMessage);
+      await attachMediaUrls(formattedOffline);
       socket.emit('offline_messages', { messages: formattedOffline });
 
       // Also replay standard message events for legacy listeners
@@ -1972,18 +2603,22 @@ io.on('connection', async (socket) => {
     console.error('[Socket connection init]', err);
   }
 
-  // Send Direct Message (supports both "send_dm" and "private_message" event names)
+  // ---- Send Direct Message ("send_dm" and "private_message") ----
   async function handleSendDm(data, ack) {
     try {
+      if (!allowSocketEvent(socket, 'msg', 30, 10 * 1000)) {
+        return ack?.({ ok: false, error: 'You are sending messages too fast' });
+      }
       const toUserId = data?.toUserId ?? data?.recipientId ?? data?.to;
       const text = typeof data?.text === 'string' ? data.text.trim() : '';
       const imageUrl = typeof data?.imageUrl === 'string' ? data.imageUrl.trim() : '';
+      const mediaPath = typeof data?.mediaPath === 'string' ? data.mediaPath.trim() : '';
 
       if (!isValidObjectId(toUserId)) {
         return ack?.({ ok: false, error: 'Valid toUserId is required' });
       }
-      if (!text && !imageUrl) {
-        return ack?.({ ok: false, error: 'Message text or imageUrl is required' });
+      if (!text && !imageUrl && !mediaPath) {
+        return ack?.({ ok: false, error: 'Message text, imageUrl or mediaPath is required' });
       }
       if (!isValidHttpUrl(imageUrl)) {
         return ack?.({ ok: false, error: 'Invalid imageUrl' });
@@ -1994,6 +2629,7 @@ io.on('connection', async (socket) => {
         recipientId: toUserId,
         text,
         imageUrl,
+        mediaPath,
       });
       if (result.error) {
         return ack?.({ ok: false, error: result.error });
@@ -2004,22 +2640,24 @@ io.on('connection', async (socket) => {
       return ack?.({ ok: false, error: 'Failed to send direct message' });
     }
   }
-
-  socket.on('send_dm', handleSendDm);
+socket.on('send_dm', handleSendDm);
   socket.on('private_message', handleSendDm);
 
-  // Send Group Message (supports both "send_group_message" and "group_message")
+  // ---- Send Group Message ("send_group_message" and "group_message") ----
   async function handleSendGroupMessage(data, ack) {
     try {
-      const groupId = data?.groupId;
+      if (!allowSocketEvent(socket, 'msg', 30, 10 * 1000)) {
+        return ack?.({ ok: false, error: 'You are sending messages too fast' });
+         const groupId = data?.groupId;
       const text = typeof data?.text === 'string' ? data.text.trim() : '';
       const imageUrl = typeof data?.imageUrl === 'string' ? data.imageUrl.trim() : '';
+      const mediaPath = typeof data?.mediaPath === 'string' ? data.mediaPath.trim() : '';
 
       if (!isValidObjectId(groupId)) {
         return ack?.({ ok: false, error: 'Valid groupId is required' });
       }
-      if (!text && !imageUrl) {
-        return ack?.({ ok: false, error: 'Message text or imageUrl is required' });
+      if (!text && !imageUrl && !mediaPath) {
+        return ack?.({ ok: false, error: 'Message text, imageUrl or mediaPath is required' });
       }
       if (!isValidHttpUrl(imageUrl)) {
         return ack?.({ ok: false, error: 'Invalid imageUrl' });
@@ -2030,6 +2668,7 @@ io.on('connection', async (socket) => {
         groupId,
         text,
         imageUrl,
+        mediaPath,
       });
       if (result.error) {
         return ack?.({ ok: false, error: result.error });
@@ -2044,7 +2683,7 @@ io.on('connection', async (socket) => {
   socket.on('send_group_message', handleSendGroupMessage);
   socket.on('group_message', handleSendGroupMessage);
 
-  // Mark messages read
+  // ---- Mark messages read ----
   socket.on('mark_read', async (data, ack) => {
     try {
       const result = await markMessagesRead({
@@ -2062,7 +2701,7 @@ io.on('connection', async (socket) => {
     }
   });
 
-  // Typing indicator
+  // ---- Typing indicator ----
   socket.on('typing', async (data) => {
     const isTyping = Boolean(data?.isTyping);
     if (data?.chatType === 'dm' && isValidObjectId(data?.peerId)) {
@@ -2086,7 +2725,7 @@ io.on('connection', async (socket) => {
     }
   });
 
-  // Join a group room explicitly (verifies membership in DB first)
+  // ---- Join a group room explicitly (verifies membership in DB first) ----
   socket.on('join_group', async (data, ack) => {
     if (!isValidObjectId(data?.groupId)) {
       return ack?.({ ok: false, error: 'Invalid groupId' });
@@ -2099,9 +2738,197 @@ io.on('connection', async (socket) => {
     return ack?.({ ok: true, groupId: String(data.groupId) });
   });
 
+  // ---- Calls: start ----
+  socket.on('call_invite', async (data, ack) => {
+    try {
+      if (!allowSocketEvent(socket, 'call', 10, 60 * 1000)) {
+        return ack?.({ ok: false, error: 'Too many call attempts' });
+      }
+      const kind = data?.kind === 'video' ? 'video' : 'audio';
+      if (userCall.has(userId)) {
+        return ack?.({ ok: false, error: 'You are already in a call' });
+      }
+
+      let chatType;
+      let peerId = null;
+      let groupId = null;
+      let invitedIds = [];
+
+      if (data?.groupId) {
+        if (!isValidObjectId(data.groupId)) {
+          return ack?.({ ok: false, error: 'Invalid groupId' });
+        }
+        const group = await Group.findOne({ _id: data.groupId, 'members.user': user._id })
+          .select('members')
+          .lean();
+        if (!group) {
+          return ack?.({ ok: false, error: 'Group not found or you are not a member' });
+        }
+        chatType = 'group';
+        groupId = String(group._id);
+        invitedIds = group.members.map((m) => String(m.user)).filter((id) => id !== userId);
+      } else {
+        const toUserId = data?.toUserId ?? data?.recipientId ?? data?.to;
+        if (!isValidObjectId(toUserId) || toUserId === userId) {
+          return ack?.({ ok: false, error: 'Valid toUserId is required' });
+        }
+        if (!(await User.exists({ _id: toUserId }))) {
+          return ack?.({ ok: false, error: 'User not found' });
+        }
+        chatType = 'dm';
+        peerId = String(toUserId);
+        invitedIds = [peerId];
+      }
+
+      const available = invitedIds.filter((id) => isUserOnline(id) && !userCall.has(id));
+      if (available.length === 0) {
+        const busy = invitedIds.some((id) => userCall.has(id));
+        const callId = crypto.randomUUID();
+        logCallMessage({
+          callerUser: user,
+          chatType,
+          peerId,
+          groupId,
+          kind,
+          status: 'missed',
+          durationSec: 0,
+          callId,
+        }).catch((err) => console.error('[call log]', err));
+        return ack?.({
+          ok: false,
+          error: busy
+            ? 'User is busy'
+            : chatType === 'dm'
+              ? 'User is offline'
+              : 'Nobody is available',
+        });
+      }
+
+      const id = crypto.randomUUID();
+      const call = {
+        id,
+        room: `call:${id}`,
+        kind,
+        chatType,
+        callerId: userId,
+        callerUser: user,
+        peerId,
+        groupId,
+        invited: new Set(available),
+        joined: new Set([userId]),
+        declined: new Set(),
+        state: 'ringing',
+        createdAt: Date.now(),
+        answeredAt: null,
+        timer: null,
+      };
+      calls.set(id, call);
+      userCall.set(userId, id);
+      if (chatType === 'dm') userCall.set(peerId, id);
+      call.timer = setTimeout(() => endCall(call, 'missed'), RING_MS);
+
+      for (const target of available) {
+        io.to(`user:${target}`).emit('incoming_call', {
+          callId: id,
+          room: call.room,
+          kind,
+          chatType,
+          groupId,
+          from: toPublicUser(user),
+          timeoutMs: RING_MS,
+        });
+      }
+
+      return ack?.({ ok: true, callId: id, room: call.room, kind });
+    } catch (err) {
+      console.error('[Socket call_invite]', err);
+      return ack?.({ ok: false, error: 'Failed to start call' });
+    }
+  });
+
+  // ---- Calls: accept ----
+  socket.on('call_accept', (data, ack) => {
+    try {
+      const call = calls.get(String(data?.callId || ''));
+      if (!call || !call.invited.has(userId)) {
+        return ack?.({ ok: false, error: 'Call not found or already ended' });
+      }
+      if (call.joined.has(userId)) {
+        return ack?.({ ok: true, callId: call.id, room: call.room, kind: call.kind });
+      }
+      const current = userCall.get(userId);
+      if (current && current !== call.id) {
+        return ack?.({ ok: false, error: 'You are already in another call' });
+      }
+
+      call.joined.add(userId);
+      userCall.set(userId, call.id);
+      if (call.state === 'ringing') {
+        call.state = 'active';
+        call.answeredAt = Date.now();
+        clearTimeout(call.timer);
+      }
+
+      emitToCall(call, 'call_accepted', {
+        callId: call.id,
+        userId,
+        user: toPublicUser(user),
+      });
+      return ack?.({ ok: true, callId: call.id, room: call.room, kind: call.kind });
+    } catch (err) {
+      console.error('[Socket call_accept]', err);
+      return ack?.({ ok: false, error: 'Failed to accept call' });
+    }
+  });
+
+  // ---- Calls: reject ----
+  socket.on('call_reject', (data, ack) => {
+    try {
+      const call = calls.get(String(data?.callId || ''));
+      if (!call || !call.invited.has(userId) || call.joined.has(userId)) {
+        return ack?.({ ok: false, error: 'Call not found or already ended' });
+      }
+      call.declined.add(userId);
+      io.to(`user:${call.callerId}`).emit('call_declined', { callId: call.id, userId });
+
+      if (call.chatType === 'dm') {
+        endCall(call, 'declined');
+      } else if (
+        call.state === 'ringing' &&
+        [...call.invited].every((id) => call.declined.has(id))
+      ) {
+        endCall(call, 'declined');
+      }
+      return ack?.({ ok: true });
+    } catch (err) {
+      console.error('[Socket call_reject]', err);
+      return ack?.({ ok: false, error: 'Failed to reject call' });
+    }
+  });
+
+  // ---- Calls: hang up / cancel ----
+  socket.on('call_end', (data, ack) => {
+    try {
+      const call = calls.get(String(data?.callId || ''));
+      if (!call) return ack?.({ ok: true });
+      const involved =
+        call.joined.has(userId) || (call.chatType === 'dm' && call.peerId === userId);
+      if (!involved) return ack?.({ ok: false, error: 'You are not part of this call' });
+      leaveCall(call, userId);
+      return ack?.({ ok: true });
+    } catch (err) {
+      console.error('[Socket call_end]', err);
+      return ack?.({ ok: false, error: 'Failed to end call' });
+    }
+  });
+
   socket.on('disconnect', async () => {
     const remaining = removeUserSocket(userId, socket.id);
     if (remaining === 0) {
+      const callId = userCall.get(userId);
+      const call = callId ? calls.get(callId) : null;
+      if (call) leaveCall(call, userId);
+
       const lastSeenAt = new Date();
       await User.updateOne(
         { _id: user._id },
@@ -2113,7 +2940,7 @@ io.on('connection', async (socket) => {
 });
 
 // =============================================================================
-// 14. START SERVER & GRACEFUL SHUTDOWN
+// 15. START SERVER & GRACEFUL SHUTDOWN
 // =============================================================================
 
 async function start() {
@@ -2127,6 +2954,29 @@ async function start() {
   });
   console.log('[DB] Connected to MongoDB Atlas');
 
+  // Build the new unique indexes (email, display name) and fill old accounts
+  try {
+    await backfillDisplayNames();
+    await User.init();
+    await Upload.init();
+  } catch (err) {
+    console.error('[DB] Index/backfill warning:', err.message);
+  }
+
+  if (isStorageConfigured()) {
+    console.log(`[storage] Supabase bucket "${SUPABASE_BUCKET}" ready`);
+  } else {
+    console.warn('[storage] Supabase is not configured: uploads are disabled');
+  }
+
+  if (MEDIA_RETENTION_DAYS > 0) {
+    const timer = setInterval(
+      () => cleanupOldMedia().catch((err) => console.error('[cleanup]', err)),
+      6 * 60 * 60 * 1000
+    );
+    timer.unref?.();
+  }
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[SERVER] Listening on port ${PORT} (${NODE_ENV})`);
   });
@@ -2135,6 +2985,10 @@ async function start() {
 start().catch((err) => {
   console.error('[FATAL] Failed to start server:', err);
   process.exit(1);
+});
+
+process.on('unhandledRejection', (err) => {
+  console.error('[unhandledRejection]', err);
 });
 
 process.on('SIGTERM', async () => {
