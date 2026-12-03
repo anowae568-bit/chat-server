@@ -478,7 +478,7 @@ async function backfillDisplayNames() {
     $or: [{ displayNameLower: { $exists: false } }, { displayNameLower: null }],
   })
     .select('displayName')
-    .lean();
+        .lean();
   let done = 0;
   for (const u of missing) {
     const dl = String(u.displayName || '').trim().toLowerCase();
@@ -578,8 +578,8 @@ function detectFile(buf, clientMime, originalName) {
   if (ascii(0, 4) === '%PDF') {
     return { kind: 'file', ext: 'pdf', contentType: 'application/pdf' };
   }
-  if (buf[0] === 0x50 && buf[1] === 0x4b && buf
-      return { kind: 'file', ext, contentType: OOXML_TYPES[ext] };
+    if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04 && OOXML_TYPES[ext]) {
+    return { kind: 'file', ext, contentType: OOXML_TYPES[ext] };
   }
   if (
     buf[0] === 0xd0 &&
@@ -2456,7 +2456,13 @@ function allowSocketEvent(socket, bucket, max, windowMs) {
   socket.data.rl[bucket] = b;
   return b.n <= max;
 }
-
+// LiveKit access token. A user can only get a token for a call they are part of.
+app.get('/livekit/token', requireAuth, async (req, res) => {
+  try {
+    const { LIVEKIT_API_KEY, LIVEKIT_API_SECRET } = process.env;
+    if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+      return res.status(500).json({ error: 'LiveKit not configured' });
+    }
     let callId = String(req.query.callId || '').trim();
     if (!callId) {
       const room = String(req.query.room || '').trim();
@@ -2648,7 +2654,8 @@ socket.on('send_dm', handleSendDm);
     try {
       if (!allowSocketEvent(socket, 'msg', 30, 10 * 1000)) {
         return ack?.({ ok: false, error: 'You are sending messages too fast' });
-         const groupId = data?.groupId;
+              }
+      const groupId = data?.groupId;
       const text = typeof data?.text === 'string' ? data.text.trim() : '';
       const imageUrl = typeof data?.imageUrl === 'string' ? data.imageUrl.trim() : '';
       const mediaPath = typeof data?.mediaPath === 'string' ? data.mediaPath.trim() : '';
