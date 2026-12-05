@@ -103,13 +103,7 @@ const UserSchema = new Schema(
     displayName: { type: String, required: true, trim: true, maxlength: 60 },
     // Unique (case-insensitive) so nobody can copy another person's display name.
     // Sparse because accounts created before this rule do not have the field yet.
-    displayNameLower: {
-      type: String,
-      unique: true,
-      sparse: true,
-      lowercase: true,
-      trim: true,
-    },
+      displayNameLower: { type: String, lowercase: true, trim: true },
     // One account per email. Gmail dots and +tags are removed in emailNormalized.
     email: { type: String, default: '', trim: true, lowercase: true },
     emailNormalized: {
@@ -282,7 +276,7 @@ const Follow = mongoose.models.Follow || mongoose.model('Follow', FollowSchema);
 // =============================================================================
 
 const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,30}$/;
+const USERNAME_REGEX = /^(?=.{3,30}$)[a-zA-Z_]+[0-9]+$/;
 const RESERVED_NAMES = new Set([
   'admin',
   'administrator',
@@ -451,19 +445,7 @@ async function findNameConflict({ username, displayName, excludeId }) {
     if (RESERVED_NAMES.has(ul)) return 'This username is reserved.';
     if (await User.exists({ ...ex, usernameLower: ul })) return 'Username is already taken.';
   }
-  if (displayName) {
-    const dl = displayName.toLowerCase();
-    if (RESERVED_NAMES.has(dl)) return 'This display name is reserved.';
-    const taken = await User.exists({
-      ...ex,
-      $or: [
-        { displayNameLower: dl },
-        { usernameLower: dl },
-        { displayName: new RegExp(`^${escapeRegex(displayName)}$`, 'i') },
-      ],
-    });
-    if (taken) return 'Display name is already taken.';
-  }
+  
   return '';
 }
 
@@ -933,8 +915,24 @@ app.get('/health', (_req, res) => {
 
 // Used to keep login timing the same whether or not the user exists
 const DUMMY_HASH = bcrypt.hashSync('not-a-real-password', 12);
-
-app.post('/auth/register', registerLimiter, async (req, res) => {
+  app.get('/auth/check-username', async (req, res) => {
+  const username = normalizeUsername(String(req.query.username || ''));
+  if (!USERNAME_REGEX.test(username)) {
+    return res.json({ available: false, reason: 'Naam ke baad number lagao, jaise anwar123' });
+  }
+  const lower = username.toLowerCase();
+  if (RESERVED_NAMES.has(lower) || (await User.exists({ usernameLower: lower }))) {
+    const base = username.replace(/[0-9]+$/, '');
+    const suggestions = [];
+    for (let i = 0; i < 15 && suggestions.length < 3; i++) {
+      const s = base + Math.floor(100 + Math.random() * 9900);
+      if (!(await User.exists({ usernameLower: s.toLowerCase() }))) suggestions.push(s);
+    }
+    return res.json({ available: false, suggestions });
+  }
+  return res.json({ available: true });
+});
+  app.post('/auth/register', registerLimiter, async (req, res) => {
   try {
     const rawUsername = req.body?.username ?? req.body?.handle;
     const rawPassword = req.body?.password;
@@ -944,7 +942,7 @@ app.post('/auth/register', registerLimiter, async (req, res) => {
     if (!USERNAME_REGEX.test(username)) {
       return res.status(400).json({
         error:
-          'Username (@id) must be 3-30 characters and contain only letters, numbers, or underscores.',
+    'ID must be your name followed by a number, like anwar123 (3-30 characters).',
       });
     }
 
@@ -2963,9 +2961,8 @@ async function start() {
 
   // Build the new unique indexes (email, display name) and fill old accounts
   try {
-    await backfillDisplayNames();
     await User.init();
-    await Upload.init();
+    await User.collection.dropIndex('displayNameLower_1').catch(() => {});
   } catch (err) {
     console.error('[DB] Index/backfill warning:', err.message);
   }
