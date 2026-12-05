@@ -2462,6 +2462,36 @@ app.get('/livekit/token', requireAuth, async (req, res) => {
       return res.status(500).json({ error: 'LiveKit not configured' });
     }
     let callId = String(req.query.callId || '').trim();
+        // Group voice lounge: room = vc_<groupId>_lounge
+    const reqRoom = String(req.query.room || '').trim();
+    const vc = /^vc_([a-f0-9]{24})_lounge$/i.exec(reqRoom);
+    if (vc) {
+      const group = await Group.findOne({
+        _id: vc[1],
+        'members.user': req.user._id,
+      }).select('_id');
+      if (!group) {
+        return res.status(403).json({ error: 'You are not a member of this group' });
+      }
+      const vcToken = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
+        identity: String(req.user._id),
+        name: req.user.displayName || req.user.username,
+        ttl: '2h',
+      });
+      vcToken.addGrant({
+        roomJoin: true,
+        room: reqRoom,
+        canPublish: true,
+        canSubscribe: true,
+        canPublishData: true,
+      });
+      return res.json({
+        token: await vcToken.toJwt(),
+        url: process.env.LIVEKIT_URL,
+        room: reqRoom,
+        kind: 'audio',
+      });
+    }
     if (!callId) {
       const room = String(req.query.room || '').trim();
       if (room.startsWith('call:')) callId = room.slice(5);
